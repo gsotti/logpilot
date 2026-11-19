@@ -79,10 +79,7 @@ spec:
       serviceAccountName: stackradar-stats-collector
       containers:
         - name: stats-collector
-          # REQUIRED: Build and push this image to your registry
-          # Example: docker build -t ghcr.io/gsotti/stackradar-k8s-stats-collector:latest .
-          #          docker push ghcr.io/gsotti/stackradar-k8s-stats-collector:latest
-          image: ghcr.io/gsotti/stackradar-k8s-stats-collector:latest
+          image: ghcr.io/gsotti/stackradar-stats-collector:latest
           imagePullPolicy: Always
           env:
             # Collection interval in milliseconds (default: 10000 = 10 seconds)

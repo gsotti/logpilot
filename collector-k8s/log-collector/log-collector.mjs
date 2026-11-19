@@ -105,13 +105,33 @@ async function resolvePodName() {
   return null;
 }
 
-async function collectPodLogs(sinceTime = null) {
+// RFC3339 timestamp prefix added by K8s when timestamps=true (e.g. "2026-06-15T10:00:00.000000000Z ")
+const K8S_TIMESTAMP_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z) (.*)/;
+
+function parseTimestampedLine(line) {
+  const m = line.match(K8S_TIMESTAMP_RE);
+  if (m) return { ts: m[1], message: m[2] };
+  return { ts: null, message: line };
+}
+
+// Sortable key with fixed-width nanoseconds, since K8s may trim trailing zeros from the fraction
+function tsKey(ts) {
+  const [, secs, frac = ''] = ts.match(/^([^.Z]+)(?:\.(\d+))?Z$/);
+  return `${secs}.${frac.padEnd(9, '0').slice(0, 9)}`;
+}
+
+// cursor = { ts, countAtTs }: timestamp of the last line sent, and how many lines with exactly
+// that timestamp were already sent. K8s truncates sinceTime to whole seconds and returns lines
+// from that second inclusively, so lines at or before the cursor must be skipped.
+async function collectPodLogs(cursor = null) {
+  const sinceTime = cursor?.ts ?? null;
+
   // Resolve pod name if using label selector
   const targetPodName = await resolvePodName();
 
   if (!targetPodName) {
     console.error('Could not resolve pod name');
-    return { success: 0, failed: 1 };
+    return { success: 0, failed: 1, cursor };
   }
 
   // Update resolved pod name cache
@@ -123,53 +143,73 @@ async function collectPodLogs(sinceTime = null) {
   console.log(`Collecting logs for ${POD_NAMESPACE}/${targetPodName}...`);
 
   try {
-    // Build log request path
-    let logPath = `/api/v1/namespaces/${POD_NAMESPACE}/pods/${targetPodName}/log?tailLines=${LOG_TAIL_LINES}`;
+    // Request logs with timestamps so we can track the last log's actual time
+    let logPath = `/api/v1/namespaces/${POD_NAMESPACE}/pods/${targetPodName}/log?timestamps=true&tailLines=${LOG_TAIL_LINES}`;
 
     if (sinceTime) {
-      logPath += `&sinceTime=${sinceTime}`;
+      logPath += `&sinceTime=${encodeURIComponent(sinceTime)}`;
     }
 
     // Get pod logs
     const logs = await k8sRequest(logPath, false);
 
     if (logs && typeof logs === 'string') {
-      // Split logs into individual lines
-      const logLines = logs.split('\n').filter(line => line.trim());
+      const rawLines = logs.split('\n').filter(line => line.trim());
 
-      console.log(`Collected ${logLines.length} log lines`);
+      console.log(`Fetched ${rawLines.length} log lines`);
 
       const appName = SYSTEM || systemFromLabelSelector(POD_LABEL_SELECTOR) || targetPodName.split('-')[0];
 
-      // Send each log line to stackradar
       let successCount = 0;
-      for (const logLine of logLines) {
-        if (logLine.trim()) {
-          await sendLog({
-            level: detectLogLevel(logLine),
-            message: logLine,
-            source: `${POD_NAMESPACE}/${targetPodName}`,
-            tenant: TENANT,
-            site: SITE,
-            environment: ENVIRONMENT,
-            system: appName,
-            metadata: {
-              cluster: CLUSTER_NAME,
-              namespace: POD_NAMESPACE,
-              pod: targetPodName
-            }
-          });
-          successCount++;
+      let skipped = 0;
+      let next = cursor ? { ...cursor } : null;
+      const cursorKey = cursor ? tsKey(cursor.ts) : null;
+      let dupesToSkip = cursor?.countAtTs ?? 0;
+
+      for (const rawLine of rawLines) {
+        const { ts, message } = parseTimestampedLine(rawLine);
+
+        if (ts && cursorKey) {
+          const key = tsKey(ts);
+          if (key < cursorKey) { skipped++; continue; }
+          if (key === cursorKey && dupesToSkip > 0) { dupesToSkip--; skipped++; continue; }
         }
+
+        // Advance the cursor (also for blank lines, so they are counted consistently)
+        if (ts) {
+          if (next && tsKey(next.ts) === tsKey(ts)) next.countAtTs++;
+          else next = { ts, countAtTs: 1 };
+        }
+
+        if (!message.trim()) continue;
+
+        await sendLog({
+          level: detectLogLevel(message),
+          message,
+          source: `${POD_NAMESPACE}/${targetPodName}`,
+          tenant: TENANT,
+          site: SITE,
+          environment: ENVIRONMENT,
+          system: appName,
+          timestamp: ts || undefined,
+          metadata: {
+            cluster: CLUSTER_NAME,
+            namespace: POD_NAMESPACE,
+            pod: targetPodName
+          }
+        });
+        successCount++;
       }
 
-      return { success: successCount, failed: 0 };
+      if (skipped) console.log(`Skipped ${skipped} already-sent log lines`);
+
+      return { success: successCount, failed: 0, cursor: next };
     }
 
-    return { success: 0, failed: 0 };
+    return { success: 0, failed: 0, cursor };
   } catch (error) {
     console.error('Error collecting pod logs:', error.message);
-    return { success: 0, failed: 1 };
+    return { success: 0, failed: 1, cursor };
   }
 }
 
@@ -251,16 +291,19 @@ async function main() {
   console.log(`Follow mode: ${FOLLOW_LOGS ? 'enabled' : 'disabled'}`);
   console.log(`Poll interval: ${POLL_INTERVAL}ms`);
 
-  let lastCollectionTime = null;
+  let cursor = null;
 
   // Main collection loop
   while (true) {
     try {
-      const stats = await collectPodLogs(lastCollectionTime);
+      const stats = await collectPodLogs(cursor);
       console.log(`Log collection complete: ${stats.success} sent, ${stats.failed} failed`);
 
-      // Update last collection time
-      lastCollectionTime = new Date().toISOString();
+      // Resume from the last sent line's own timestamp (not wall-clock time), so bursts aren't
+      // lost between polls; already-sent lines are skipped via the cursor
+      if (stats.cursor) {
+        cursor = stats.cursor;
+      }
 
       if (!FOLLOW_LOGS) {
         console.log('Follow mode disabled, exiting after single collection');
